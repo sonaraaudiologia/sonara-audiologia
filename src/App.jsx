@@ -672,6 +672,117 @@ function Field({ label, children }) {
   );
 }
 
+// ── Adjuntos de la Historia Clínica (PDF y fotos) ─────────────────────────────
+// Los archivos viven en Supabase Storage (bucket privado "historia-clinica"), en la carpeta
+// del paciente. Cada evolución guarda solo la referencia en `adjuntos`:
+//   [{ id, path, nombre, tipo, tamano }]
+// Se abren con links firmados que vencen a los 5 minutos (nunca hay un link público fijo).
+const BUCKET_HC = "historia-clinica";
+const MAX_MB_ADJUNTO = 10;
+
+function nombreSeguroArchivo(nombre) {
+  return (nombre || "archivo").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9._-]+/g, "_").slice(-80);
+}
+
+function esAdjuntoValido(file) {
+  return file.type === "application/pdf" || (file.type || "").startsWith("image/") || /\.(pdf|jpe?g|png|webp|heic|heif)$/i.test(file.name || "");
+}
+
+async function subirAdjuntosHC(pacienteId, files) {
+  const subidos = [];
+  const errores = [];
+  for (const file of files) {
+    if (!esAdjuntoValido(file)) { errores.push(`${file.name}: solo se admiten PDF o fotos`); continue; }
+    if (file.size > MAX_MB_ADJUNTO * 1024 * 1024) { errores.push(`${file.name}: supera los ${MAX_MB_ADJUNTO} MB`); continue; }
+    const id = uid();
+    const path = `${pacienteId || "sin-paciente"}/${id}-${nombreSeguroArchivo(file.name)}`;
+    const { error } = await supabase.storage.from(BUCKET_HC).upload(path, file, { contentType: file.type || undefined, upsert: false });
+    if (error) { console.error("Error subiendo adjunto:", error); errores.push(`${file.name}: ${error.message || "no se pudo subir"}`); continue; }
+    subidos.push({ id, path, nombre: file.name, tipo: file.type || "", tamano: file.size });
+  }
+  if (errores.length) alert("⚠️ Algunos archivos no se adjuntaron:\n\n" + errores.join("\n"));
+  return subidos;
+}
+
+async function borrarAdjuntosHC(adjuntos) {
+  const paths = (Array.isArray(adjuntos) ? adjuntos : []).map(a => a && a.path).filter(Boolean);
+  if (paths.length === 0) return;
+  const { error } = await supabase.storage.from(BUCKET_HC).remove(paths);
+  if (error) console.error("Error borrando adjuntos:", error);
+}
+
+async function abrirAdjuntoHC(adj) {
+  // Abrimos la pestaña en el mismo click (si no, el navegador la bloquea como popup)
+  const win = window.open("", "_blank");
+  const { data: firmado, error } = await supabase.storage.from(BUCKET_HC).createSignedUrl(adj.path, 300);
+  if (error || !firmado?.signedUrl) {
+    if (win) win.close();
+    return alert("⚠️ No se pudo abrir el archivo." + (error?.message ? `\n${error.message}` : ""));
+  }
+  if (win) win.location.href = firmado.signedUrl; else window.location.href = firmado.signedUrl;
+}
+
+function iconoAdjunto(adj) {
+  const esPdf = (adj.tipo || "").includes("pdf") || /\.pdf$/i.test(adj.nombre || "");
+  return esPdf ? "📄" : "🖼️";
+}
+
+function ChipAdjunto({ adj, onQuitar }) {
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#fff", border: "1px solid #D1D5DB", borderRadius: 14, padding: "3px 8px 3px 9px", fontSize: 12, maxWidth: 240 }}>
+      <button type="button" onClick={() => abrirAdjuntoHC(adj)} title="Abrir"
+        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#1a6b6b", fontWeight: 600, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {iconoAdjunto(adj)} {adj.nombre}
+      </button>
+      {onQuitar && (
+        <button type="button" onClick={onQuitar} title="Quitar"
+          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#DC2626", fontSize: 14, lineHeight: 1 }}>×</button>
+      )}
+    </span>
+  );
+}
+
+// Solo lectura: chips de los adjuntos de una evolución
+function AdjuntosHC({ adjuntos }) {
+  const lista = Array.isArray(adjuntos) ? adjuntos : [];
+  if (lista.length === 0) return null;
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+      {lista.map(a => <ChipAdjunto key={a.id || a.path} adj={a} />)}
+    </div>
+  );
+}
+
+// Editable: botón para adjuntar (sube en el momento) + chips con × para quitar.
+// Quitar solo saca el archivo de la lista; se borra del almacenamiento al guardar la evolución.
+function SelectorAdjuntosHC({ pacienteId, adjuntos, onChange, onSubiendoChange }) {
+  const [subiendo, setSubiendo] = useState(false);
+  const inputRef = useRef(null);
+  const lista = Array.isArray(adjuntos) ? adjuntos : [];
+  async function elegir(e) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length === 0) return;
+    setSubiendo(true); if (onSubiendoChange) onSubiendoChange(true);
+    try {
+      const nuevos = await subirAdjuntosHC(pacienteId, files);
+      if (nuevos.length) onChange([...lista, ...nuevos]);
+    } finally { setSubiendo(false); if (onSubiendoChange) onSubiendoChange(false); }
+  }
+  return (
+    <div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+        {lista.map(a => <ChipAdjunto key={a.id || a.path} adj={a} onQuitar={() => onChange(lista.filter(x => (x.id || x.path) !== (a.id || a.path)))} />)}
+        <button type="button" onClick={() => inputRef.current && inputRef.current.click()} disabled={subiendo}
+          style={{ background: "#EEF2FF", color: "#4338CA", border: "1.5px dashed #A5B4FC", borderRadius: 14, padding: "4px 12px", fontSize: 12, fontWeight: 700, cursor: subiendo ? "wait" : "pointer" }}>
+          {subiendo ? "⏳ Subiendo..." : "📎 Adjuntar PDF / foto"}
+        </button>
+      </div>
+      <input ref={inputRef} type="file" multiple accept="application/pdf,image/*" onChange={elegir} style={{ display: "none" }} />
+    </div>
+  );
+}
+
 // Selector de paciente con buscador (reemplaza al <select> nativo, que en Chrome/Windows
 // se dibuja en blanco con listas largas). value = id del paciente o "" ; onChange recibe el id o "".
 function SelectorPaciente({ pacientes, value, onChange, placeholder = "Seleccionar...", style }) {
@@ -1618,8 +1729,14 @@ function useSupabase() {
     if (!pac) return;
     const anterior = (pac.historia || []).find(e => e.id === entradaActualizada.id);
     const historia = (pac.historia || []).map(e => e.id === entradaActualizada.id ? { ...e, ...entradaActualizada } : e);
-    await supabase.from("pacientes").update({ historia }).eq("id", pacId);
+    const { error } = await supabase.from("pacientes").update({ historia }).eq("id", pacId);
+    if (error) { console.error("Error editando entrada HC:", error); alert("⚠️ No se pudo guardar la entrada."); return; }
     setData(d => ({ ...d, pacientes: d.pacientes.map(p => p.id === pacId ? { ...p, historia } : p) }));
+    // Adjuntos que se quitaron al editar → se borran del almacenamiento
+    if (Array.isArray(entradaActualizada.adjuntos)) {
+      const quedan = new Set(entradaActualizada.adjuntos.map(a => a.path));
+      borrarAdjuntosHC((anterior?.adjuntos || []).filter(a => !quedan.has(a.path)));
+    }
     logAuditoria(window.__sonaraUsuario, "EDITAR", "historia_clinica", `${pac.apellido}, ${pac.nombre} — entrada editada`, anterior, entradaActualizada);
   }, [data.pacientes]);
 
@@ -1628,8 +1745,10 @@ function useSupabase() {
     if (!pac) return;
     const item = (pac.historia || []).find(e => e.id === entradaId);
     const historia = (pac.historia || []).filter(e => e.id !== entradaId);
-    await supabase.from("pacientes").update({ historia }).eq("id", pacId);
+    const { error } = await supabase.from("pacientes").update({ historia }).eq("id", pacId);
+    if (error) { console.error("Error eliminando entrada HC:", error); alert("⚠️ No se pudo eliminar la entrada."); return; }
     setData(d => ({ ...d, pacientes: d.pacientes.map(p => p.id === pacId ? { ...p, historia } : p) }));
+    if (item?.adjuntos?.length) borrarAdjuntosHC(item.adjuntos);
     logAuditoria(window.__sonaraUsuario, "ELIMINAR", "historia_clinica", `${pac.apellido}, ${pac.nombre} — entrada eliminada`, item, null);
   }, [data.pacientes]);
 
@@ -3287,6 +3406,7 @@ function Turnos({ data, db, saldoPaciente, usuario, onNavigate, onEditarPaciente
                         <span style={{ fontSize: 11, color: "#888" }}>{formatFecha(ev.fecha)}</span>
                       </div>
                       <p style={{ margin: 0, fontSize: 13 }}>{ev.descripcion}</p>
+                      {ev._tipo === "hc" && <AdjuntosHC adjuntos={ev.adjuntos} />}
                       {ev.profesional && <div style={{ fontSize: 11, color:"#888", marginTop:3 }}>{ev.profesional}</div>}
                     </div>
                   );
@@ -3717,9 +3837,10 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
 
   // HC state
   const [evModal, setEvModal] = useState(false);
-  const [evForm, setEvForm] = useState({ fecha: today(), practicas: [], tipo: "", descripcion: "", profesional: "" });
+  const [evForm, setEvForm] = useState({ fecha: today(), practicas: [], tipo: "", descripcion: "", profesional: "", adjuntos: [] });
   const [editandoHC, setEditandoHC] = useState(null);
-  const [hcEditForm, setHcEditForm] = useState({ fecha: "", tipo: "", descripcion: "", profesional: "" });
+  const [hcEditForm, setHcEditForm] = useState({ fecha: "", tipo: "", descripcion: "", profesional: "", adjuntos: [], adjuntosOriginales: [] });
+  const [subiendoAdj, setSubiendoAdj] = useState(false);
 
   // Insumos state
   const [insumoForm, setInsumoForm] = useState({ fecha: today(), insumos: [], total: "", seña: "", estado: "pendiente", notas: "" });
@@ -3778,6 +3899,7 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
 
   async function agregarEvento() {
     if (!evForm.descripcion) return alert("Escribí una descripción.");
+    if (subiendoAdj) return alert("Esperá a que terminen de subir los archivos.");
     setSaving(true);
     try {
       const practicas = Array.isArray(evForm.practicas) ? evForm.practicas : [];
@@ -3786,8 +3908,20 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
         tipo: practicas.length > 0 ? practicas.join(", ") : (evForm.tipo || "Consulta"),
       });
       setEvModal(false);
-      setEvForm({ fecha: today(), practicas: [], tipo: "", descripcion: "", profesional: "" });
+      setEvForm({ fecha: today(), practicas: [], tipo: "", descripcion: "", profesional: "", adjuntos: [] });
     } finally { setSaving(false); }
+  }
+
+  // Cancelar sin guardar: los archivos recién subidos se borran para no dejar huérfanos
+  function cancelarNuevaEvolucion() {
+    borrarAdjuntosHC(evForm.adjuntos);
+    setEvForm(f => ({ ...f, adjuntos: [] }));
+    setEvModal(false);
+  }
+  function cancelarEdicionHC() {
+    const originales = new Set((hcEditForm.adjuntosOriginales || []).map(a => a.path));
+    borrarAdjuntosHC((hcEditForm.adjuntos || []).filter(a => !originales.has(a.path)));
+    setEditandoHC(null);
   }
 
   function agregarInsumoItem() {
@@ -3864,7 +3998,7 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
           {tab === "hc" && (
             <div>
               <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
-                <button onClick={() => setEvModal(!evModal)} style={{ ...btnPrimary, padding: "7px 14px", fontSize: 13 }}>
+                <button onClick={() => { if (evModal) cancelarNuevaEvolucion(); else setEvModal(true); }} style={{ ...btnPrimary, padding: "7px 14px", fontSize: 13 }}>
                   {evModal ? "▲ Cerrar" : "+ Nueva evolución"}
                 </button>
               </div>
@@ -3883,9 +4017,12 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
                       {PROFESIONALES.map(p => <option key={p.key}>{p.key}</option>)}
                     </select>
                   </Field>
+                  <Field label="Adjuntos (PDF o fotos)">
+                    <SelectorAdjuntosHC pacienteId={pacienteId} adjuntos={evForm.adjuntos} onChange={adjuntos => setEvForm(f => ({ ...f, adjuntos }))} onSubiendoChange={setSubiendoAdj} />
+                  </Field>
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    <button onClick={() => setEvModal(false)} style={btnSecondary}>Cancelar</button>
-                    <button onClick={agregarEvento} disabled={saving} style={btnPrimary}>{saving ? "Guardando..." : "Guardar evolución"}</button>
+                    <button onClick={cancelarNuevaEvolucion} style={btnSecondary}>Cancelar</button>
+                    <button onClick={agregarEvento} disabled={saving || subiendoAdj} style={btnPrimary}>{saving ? "Guardando..." : subiendoAdj ? "Subiendo archivos..." : "Guardar evolución"}</button>
                   </div>
                 </div>
               )}
@@ -3909,12 +4046,15 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
                               {PROFESIONALES.map(p => <option key={p.key}>{p.key}</option>)}
                             </select>
                           </Field>
+                          <Field label="Adjuntos (PDF o fotos)">
+                            <SelectorAdjuntosHC pacienteId={pacienteId} adjuntos={hcEditForm.adjuntos} onChange={adjuntos => setHcEditForm(f => ({ ...f, adjuntos }))} onSubiendoChange={setSubiendoAdj} />
+                          </Field>
                           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 6 }}>
-                            <button onClick={() => setEditandoHC(null)} style={{ ...btnSecondary, fontSize: 12, padding: "5px 10px" }}>Cancelar</button>
-                            <button onClick={async () => {
-                              await db.actualizarEntradaHC(pacienteId, { id: ev.id, fecha: hcEditForm.fecha, tipo: hcEditForm.tipo, descripcion: hcEditForm.descripcion, profesional: hcEditForm.profesional });
+                            <button onClick={cancelarEdicionHC} style={{ ...btnSecondary, fontSize: 12, padding: "5px 10px" }}>Cancelar</button>
+                            <button disabled={subiendoAdj} onClick={async () => {
+                              await db.actualizarEntradaHC(pacienteId, { id: ev.id, fecha: hcEditForm.fecha, tipo: hcEditForm.tipo, descripcion: hcEditForm.descripcion, profesional: hcEditForm.profesional, adjuntos: hcEditForm.adjuntos || [] });
                               setEditandoHC(null);
-                            }} style={{ ...btnPrimary, fontSize: 12, padding: "5px 10px" }}>Guardar</button>
+                            }} style={{ ...btnPrimary, fontSize: 12, padding: "5px 10px" }}>{subiendoAdj ? "Subiendo..." : "Guardar"}</button>
                           </div>
                         </div>
                       );
@@ -3927,7 +4067,7 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
                             <span style={{ fontSize: 11, color: "#888" }}>{formatFecha(ev.fecha)}</span>
                             {esHC && (
                               <>
-                                <button onClick={() => { setEditandoHC(ev.id); setHcEditForm({ fecha: ev.fecha || "", tipo: ev.tipo || "", descripcion: ev.descripcion || "", profesional: ev.profesional || "" }); }} title="Editar"
+                                <button onClick={() => { setEditandoHC(ev.id); setHcEditForm({ fecha: ev.fecha || "", tipo: ev.tipo || "", descripcion: ev.descripcion || "", profesional: ev.profesional || "", adjuntos: ev.adjuntos || [], adjuntosOriginales: ev.adjuntos || [] }); }} title="Editar"
                                   style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, padding: 0, color: "#555" }}>✎</button>
                                 <button onClick={() => { if (window.confirm("¿Eliminar esta entrada de la historia clínica?")) db.eliminarEntradaHC(pacienteId, ev.id); }} title="Eliminar"
                                   style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, padding: 0, color: "#DC2626" }}>×</button>
@@ -3936,6 +4076,7 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
                           </div>
                         </div>
                         <div style={{ fontSize: 13, color: "#374151" }}>{ev.descripcion}</div>
+                        {esHC && <AdjuntosHC adjuntos={ev.adjuntos} />}
                         {ev.profesional && <div style={{ fontSize: 11, color: "#888", marginTop: 3 }}>{ev.profesional}</div>}
                       </div>
                     );
@@ -4304,9 +4445,10 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
     etiquetas: []
   });
   const [evModal, setEvModal] = useState(false);
-  const [evForm, setEvForm] = useState({ fecha: today(), tipo: "consulta", descripcion: "", profesional: "" });
+  const [evForm, setEvForm] = useState({ fecha: today(), tipo: "consulta", descripcion: "", profesional: "", adjuntos: [] });
+  const [subiendoAdj, setSubiendoAdj] = useState(false);
   const [editandoHC, setEditandoHC] = useState(null); // id de la entrada HC en edición
-  const [hcEditForm, setHcEditForm] = useState({ fecha: "", tipo: "", descripcion: "", profesional: "" });
+  const [hcEditForm, setHcEditForm] = useState({ fecha: "", tipo: "", descripcion: "", profesional: "", adjuntos: [], adjuntosOriginales: [] });
   const [insumoModal, setInsumoModal] = useState(false);
   const [ventaModal, setVentaModal] = useState(false);
   const [ventaForm, setVentaForm] = useState({ fecha: today(), marca_der: "", modelo_der: "", marca_izq: "", modelo_izq: "", precio: "", obraSocialCubre: "", condicion_pago_os: "", saldoPaciente: "", condicion_pago_paciente: "", estado: "presupuestado", observaciones: "" });
@@ -4412,13 +4554,26 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
     setSaving(true);
     try {
       const practicas = Array.isArray(evForm.practicas) ? evForm.practicas : [];
+      if (subiendoAdj) { alert("Esperá a que terminen de subir los archivos."); return; }
       await db.agregarEntradaHC(verHC, {
         ...evForm,
         tipo: practicas.length > 0 ? practicas.join(", ") : (evForm.tipo || "Consulta"),
       });
       setEvModal(false);
-      setEvForm({ fecha: today(), tipo: "consulta", practicas: [], descripcion: "", profesional: "" });
+      setEvForm({ fecha: today(), tipo: "consulta", practicas: [], descripcion: "", profesional: "", adjuntos: [] });
     } finally { setSaving(false); }
+  }
+
+  // Cancelar sin guardar: los archivos recién subidos se borran para no dejar huérfanos
+  function cancelarNuevaEvolucion() {
+    borrarAdjuntosHC(evForm.adjuntos);
+    setEvForm(f => ({ ...f, adjuntos: [] }));
+    setEvModal(false);
+  }
+  function cancelarEdicionHC() {
+    const originales = new Set((hcEditForm.adjuntosOriginales || []).map(a => a.path));
+    borrarAdjuntosHC((hcEditForm.adjuntos || []).filter(a => !originales.has(a.path)));
+    setEditandoHC(null);
   }
 
   function agregarInsumoItem() {
@@ -4825,12 +4980,15 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
                             {PROFESIONALES.map(p => <option key={p.key}>{p.key}</option>)}
                           </select>
                         </Field>
+                        <Field label="Adjuntos (PDF o fotos)">
+                          <SelectorAdjuntosHC pacienteId={pacienteHC.id} adjuntos={hcEditForm.adjuntos} onChange={adjuntos => setHcEditForm(f => ({ ...f, adjuntos }))} onSubiendoChange={setSubiendoAdj} />
+                        </Field>
                         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 6 }}>
-                          <button onClick={() => setEditandoHC(null)} style={{ ...btnSecondary, fontSize: 12, padding: "5px 10px" }}>Cancelar</button>
-                          <button onClick={async () => {
-                            await db.actualizarEntradaHC(pacienteHC.id, { id: ev.id, fecha: hcEditForm.fecha, tipo: hcEditForm.tipo, descripcion: hcEditForm.descripcion, profesional: hcEditForm.profesional });
+                          <button onClick={cancelarEdicionHC} style={{ ...btnSecondary, fontSize: 12, padding: "5px 10px" }}>Cancelar</button>
+                          <button disabled={subiendoAdj} onClick={async () => {
+                            await db.actualizarEntradaHC(pacienteHC.id, { id: ev.id, fecha: hcEditForm.fecha, tipo: hcEditForm.tipo, descripcion: hcEditForm.descripcion, profesional: hcEditForm.profesional, adjuntos: hcEditForm.adjuntos || [] });
                             setEditandoHC(null);
-                          }} style={{ ...btnPrimary, fontSize: 12, padding: "5px 10px" }}>Guardar</button>
+                          }} style={{ ...btnPrimary, fontSize: 12, padding: "5px 10px" }}>{subiendoAdj ? "Subiendo..." : "Guardar"}</button>
                         </div>
                       </div>
                     );
@@ -4843,7 +5001,7 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
                           <span style={{ fontSize: 12, color: "#888" }}>{formatFecha(ev.fecha)}</span>
                           {esHC && (
                             <>
-                              <button onClick={() => { setEditandoHC(ev.id); setHcEditForm({ fecha: ev.fecha || "", tipo: ev.tipo || "", descripcion: ev.descripcion || "", profesional: ev.profesional || "" }); }} title="Editar"
+                              <button onClick={() => { setEditandoHC(ev.id); setHcEditForm({ fecha: ev.fecha || "", tipo: ev.tipo || "", descripcion: ev.descripcion || "", profesional: ev.profesional || "", adjuntos: ev.adjuntos || [], adjuntosOriginales: ev.adjuntos || [] }); }} title="Editar"
                                 style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, padding: 0, color: "#555" }}>✎</button>
                               <button onClick={() => { if (window.confirm("¿Eliminar esta entrada de la historia clínica?")) db.eliminarEntradaHC(pacienteHC.id, ev.id); }} title="Eliminar"
                                 style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, padding: 0, color: "#DC2626" }}>×</button>
@@ -4852,6 +5010,7 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
                         </div>
                       </div>
                       <p style={{ margin: 0, fontSize: 14 }}>{ev.descripcion}</p>
+                      {esHC && <AdjuntosHC adjuntos={ev.adjuntos} />}
                       {ev.profesional && <div style={{ fontSize: 12, color: "#888", marginTop: 4 }}>{ev.profesional}</div>}
                     </div>
                   );
@@ -4949,9 +5108,12 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
                   {PROFESIONALES.map(p => <option key={p.key}>{p.key}</option>)}
                 </select>
               </Field>
+              <Field label="Adjuntos (PDF o fotos)">
+                <SelectorAdjuntosHC pacienteId={verHC} adjuntos={evForm.adjuntos} onChange={adjuntos => setEvForm(f => ({ ...f, adjuntos }))} onSubiendoChange={setSubiendoAdj} />
+              </Field>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-                <button onClick={() => setEvModal(false)} style={btnSecondary}>Cancelar</button>
-                <button onClick={agregarEvento} disabled={saving} style={btnPrimary}>{saving ? "Guardando..." : "Agregar"}</button>
+                <button onClick={cancelarNuevaEvolucion} style={btnSecondary}>Cancelar</button>
+                <button onClick={agregarEvento} disabled={saving || subiendoAdj} style={btnPrimary}>{saving ? "Guardando..." : subiendoAdj ? "Subiendo archivos..." : "Agregar"}</button>
               </div>
             </div>
           )}
