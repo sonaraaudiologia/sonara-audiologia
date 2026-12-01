@@ -1497,7 +1497,18 @@ function useSupabase() {
             if (payload.eventType === "INSERT") {
               if (!lista.find(r => r.id === nueva.id)) return { ...prev, [tabla]: [...lista, nueva] };
             } else if (payload.eventType === "UPDATE") {
-              return { ...prev, [tabla]: lista.map(r => r.id === nueva.id ? nueva : r) };
+              // Supabase no siempre manda las columnas grandes que no cambiaron (ej. `historia`):
+              // se combina con la fila que ya teníamos para no vaciarlas en pantalla.
+              const crudo = payload.new || {};
+              return { ...prev, [tabla]: lista.map(r => {
+                if (r.id !== nueva.id) return r;
+                const combinada = transformar(tabla, [{ ...r, ...crudo }])[0];
+                if (tabla === "pacientes") {
+                  if (!Array.isArray(crudo.historia)) combinada.historia = r.historia || [];
+                  if (!Array.isArray(crudo.etiquetas)) combinada.etiquetas = r.etiquetas || [];
+                }
+                return combinada;
+              }) };
             } else if (payload.eventType === "DELETE") {
               return { ...prev, [tabla]: lista.filter(r => r.id !== payload.old.id) };
             }
@@ -1703,8 +1714,9 @@ function useSupabase() {
     if (!error) {
       setData(d => ({ ...d, pacientes: d.pacientes.map(p => p.id === pac.id ? { ...p, ...fromDB(payload), historia: p.historia } : p) }));
       if (itemAnterior) {
-        pushUndo({ tipo: "actualizar", tabla: "pacientes", item: { ...payload, id: pac.id }, itemAnterior: { ...toDB(itemAnterior), id: itemAnterior.id }, descripcion: `Paciente ${pac.apellido}, ${pac.nombre} editado` });
-        logAuditoria(window.__sonaraUsuario, "EDITAR", "pacientes", `Paciente ${pac.apellido}, ${pac.nombre}`, toDB(itemAnterior), payload);
+        const { historia: _hAnt, ...fichaAnterior } = toDB(itemAnterior);
+        pushUndo({ tipo: "actualizar", tabla: "pacientes", item: { ...payload, id: pac.id }, itemAnterior: { ...fichaAnterior, id: itemAnterior.id }, descripcion: `Paciente ${pac.apellido}, ${pac.nombre} editado` });
+        logAuditoria(window.__sonaraUsuario, "EDITAR", "pacientes", `Paciente ${pac.apellido}, ${pac.nombre}`, fichaAnterior, payload);
       }
       // Si cambió la fecha de retiro de un audífono → (re)programar seguimiento posventa
       const fRetiro = fechaRetiroNueva(pac, itemAnterior);
@@ -1740,8 +1752,9 @@ function useSupabase() {
   }, [data.pacientes]);
 
   const actualizarEntradaHC = useCallback(async (pacId, entradaActualizada) => {
-    const pac = data.pacientes.find(p => p.id === pacId);
-    if (!pac) return;
+    // Siempre partir de la historia guardada en la base, nunca de la copia en memoria
+    const { data: pac, error: errLect } = await supabase.from("pacientes").select("historia, apellido, nombre").eq("id", pacId).maybeSingle();
+    if (errLect || !pac || !Array.isArray(pac.historia)) { console.error("Error leyendo HC:", errLect); alert("⚠️ No se pudo leer la historia clínica. No se guardó el cambio."); return; }
     const anterior = (pac.historia || []).find(e => e.id === entradaActualizada.id);
     const historia = (pac.historia || []).map(e => e.id === entradaActualizada.id ? { ...e, ...entradaActualizada } : e);
     const { error } = await supabase.from("pacientes").update({ historia }).eq("id", pacId);
@@ -1756,8 +1769,8 @@ function useSupabase() {
   }, [data.pacientes]);
 
   const eliminarEntradaHC = useCallback(async (pacId, entradaId) => {
-    const pac = data.pacientes.find(p => p.id === pacId);
-    if (!pac) return;
+    const { data: pac, error: errLect } = await supabase.from("pacientes").select("historia, apellido, nombre").eq("id", pacId).maybeSingle();
+    if (errLect || !pac || !Array.isArray(pac.historia)) { console.error("Error leyendo HC:", errLect); alert("⚠️ No se pudo leer la historia clínica. No se eliminó la entrada."); return; }
     const item = (pac.historia || []).find(e => e.id === entradaId);
     const historia = (pac.historia || []).filter(e => e.id !== entradaId);
     const { error } = await supabase.from("pacientes").update({ historia }).eq("id", pacId);
