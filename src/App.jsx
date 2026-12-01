@@ -1401,9 +1401,11 @@ function useSupabase() {
     compras: [["fecha", false]],
   };
   async function recargarTabla(tabla) {
-    let q = supabase.from(tabla).select("*");
-    (ORDEN_TABLAS[tabla] || []).forEach(([col, asc]) => { q = q.order(col, { ascending: asc }); });
-    const { data: rows, error } = await q;
+    const { data: rows, error } = await traerTodas(() => {
+      let q = supabase.from(tabla).select("*");
+      (ORDEN_TABLAS[tabla] || []).forEach(([col, asc]) => { q = q.order(col, { ascending: asc }); });
+      return q;
+    });
     if (error) throw new Error(error.message);
     setData(d => ({ ...d, [tabla]: transformar(tabla, rows || []) }));
   }
@@ -1506,15 +1508,28 @@ function useSupabase() {
     return () => channels.forEach(ch => supabase.removeChannel(ch));
   }, []);
 
+  // Supabase devuelve como máximo 1000 filas por consulta: se trae todo por páginas
+  async function traerTodas(armarQuery) {
+    const PAGINA = 1000;
+    let todas = [];
+    for (let desde = 0; ; desde += PAGINA) {
+      const { data: filas, error } = await armarQuery().order("id").range(desde, desde + PAGINA - 1);
+      if (error) return { data: null, error };
+      todas = todas.concat(filas || []);
+      if (!filas || filas.length < PAGINA) break;
+    }
+    return { data: todas, error: null };
+  }
+
   async function cargarTodo() {
     try {
       const [pac, tur, ven, rec, com, stk] = await Promise.all([
-        supabase.from("pacientes").select("*").order("apellido"),
-        supabase.from("turnos").select("*").order("fecha").order("hora"),
-        supabase.from("ventas").select("*").order("fecha", { ascending: false }),
-        supabase.from("recordatorios").select("*").order("fecha").order("hora"),
-        supabase.from("compras").select("*").order("fecha", { ascending: false }),
-        supabase.from("stock").select("*").order("created_at", { ascending: false }),
+        traerTodas(() => supabase.from("pacientes").select("*").order("apellido")),
+        traerTodas(() => supabase.from("turnos").select("*").order("fecha").order("hora")),
+        traerTodas(() => supabase.from("ventas").select("*").order("fecha", { ascending: false })),
+        traerTodas(() => supabase.from("recordatorios").select("*").order("fecha").order("hora")),
+        traerTodas(() => supabase.from("compras").select("*").order("fecha", { ascending: false })),
+        traerTodas(() => supabase.from("stock").select("*").order("created_at", { ascending: false })),
       ]);
       if (pac.error || tur.error) throw new Error(pac.error?.message || tur.error?.message);
       setData({
