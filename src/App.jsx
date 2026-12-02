@@ -62,6 +62,22 @@ function uid() { return crypto.randomUUID ? crypto.randomUUID() : Math.random().
 function normalizar(str) {
   return (str || "").toString().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
+// Búsqueda por palabra clave en entradas de historia clínica (todas las palabras deben aparecer, sin acentos)
+function coincideBusqHC(ev, q) {
+  const t = normalizar(q || "").trim();
+  if (!t) return true;
+  const texto = normalizar([ev.tipo, ev.descripcion, ev.profesional, Array.isArray(ev.practicas) ? ev.practicas.join(" ") : "", ev.fecha, formatFecha(ev.fecha)].filter(Boolean).join(" "));
+  return t.split(/\s+/).every(w => texto.includes(w));
+}
+function BuscadorHC({ value, onChange, total, visibles }) {
+  return (
+    <div style={{ position: "relative", flex: 1, minWidth: 180 }}>
+      <input style={{ ...inputStyle, paddingLeft: 30, paddingRight: value ? 28 : 10, fontSize: 13 }} value={value} onChange={e => onChange(e.target.value)} placeholder="🔍 Buscar en evoluciones..." />
+      {value && <button onClick={() => onChange("")} title="Limpiar" style={{ position: "absolute", right: 6, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", color: "#888", fontSize: 14 }}>×</button>}
+      {value && <div style={{ fontSize: 11, color: "#888", marginTop: 3 }}>{visibles} de {total} entradas</div>}
+    </div>
+  );
+}
 
 // Compara el "Derivado por" de la ficha con el nombre de un derivador del catálogo.
 // Ignora títulos (Dr., Dra., Lic., etc.), tildes, mayúsculas y orden de palabras, y
@@ -3865,6 +3881,7 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
 
   // HC state
   const [evModal, setEvModal] = useState(false);
+  const [busqHC, setBusqHC] = useState("");
   const [evForm, setEvForm] = useState({ fecha: today(), practicas: [], tipo: "", descripcion: "", profesional: "", adjuntos: [] });
   const [editandoHC, setEditandoHC] = useState(null);
   const [hcEditForm, setHcEditForm] = useState({ fecha: "", tipo: "", descripcion: "", profesional: "", adjuntos: [], adjuntosOriginales: [] });
@@ -4025,8 +4042,9 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
           {/* ── HISTORIA CLÍNICA ── */}
           {tab === "hc" && (
             <div>
-              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
-                <button onClick={() => { if (evModal) cancelarNuevaEvolucion(); else setEvModal(true); }} style={{ ...btnPrimary, padding: "7px 14px", fontSize: 13 }}>
+              <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "flex-start", gap: 10, marginBottom: 12 }}>
+                {todaHC.length > 0 && <BuscadorHC value={busqHC} onChange={setBusqHC} total={todaHC.length} visibles={todaHC.filter(ev => coincideBusqHC(ev, busqHC)).length} />}
+                <button onClick={() => { if (evModal) cancelarNuevaEvolucion(); else setEvModal(true); }} style={{ ...btnPrimary, padding: "7px 14px", fontSize: 13, whiteSpace: "nowrap" }}>
                   {evModal ? "▲ Cerrar" : "+ Nueva evolución"}
                 </button>
               </div>
@@ -4056,8 +4074,10 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
               )}
               {todaHC.length === 0
                 ? <div style={{ textAlign: "center", color: "#aaa", padding: 30 }}>Sin entradas en la historia clínica</div>
+                : todaHC.filter(ev => coincideBusqHC(ev, busqHC)).length === 0
+                ? <div style={{ textAlign: "center", color: "#aaa", padding: 30 }}>Ninguna entrada coincide con "{busqHC}"</div>
                 : <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {todaHC.map(ev => {
+                  {todaHC.filter(ev => coincideBusqHC(ev, busqHC)).map(ev => {
                     const c = coloresHC[ev._tipo] || coloresHC.hc;
                     const esHC = ev._tipo === "hc";
                     if (esHC && editandoHC === ev.id) {
@@ -4454,6 +4474,8 @@ function FichaPaciente({ pacienteId, data, db, usuario, onClose, onAbrirVenta })
 function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAbrirVenta }) {
   const [modal, setModal] = useState(null);
   const [verHC, setVerHC] = useState(null);
+  const [busqHCModal, setBusqHCModal] = useState("");
+  useEffect(() => { setBusqHCModal(""); }, [verHC]);
   const [verRapido, setVerRapido] = useState(null);
   const [fichaAbierta, setFichaAbierta] = useState(null);
 
@@ -4989,9 +5011,12 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
               .sort((a, b) => b.fecha.localeCompare(a.fecha));
             if (todo.length === 0) return <div style={{ textAlign: "center", color: "#aaa", padding: 20 }}>Sin entradas aún</div>;
             const colores = { hc: { bg: "#F0FDF4", border: "#BBF7D0", icon: "🩺" }, compra: { bg: "#FEF3C7", border: "#FDE68A", icon: "🛍️" }, rec: { bg: "#EDE9FE", border: "#C4B5FD", icon: "🔔" }, venta: { bg: "#E0F2FE", border: "#BAE6FD", icon: "🛒" } };
+            const filtrado = todo.filter(ev => coincideBusqHC(ev, busqHCModal));
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {todo.map(ev => {
+                <div style={{ display: "flex", marginBottom: 4 }}><BuscadorHC value={busqHCModal} onChange={setBusqHCModal} total={todo.length} visibles={filtrado.length} /></div>
+                {filtrado.length === 0 && <div style={{ textAlign: "center", color: "#aaa", padding: 20 }}>Ninguna entrada coincide con "{busqHCModal}"</div>}
+                {filtrado.map(ev => {
                   const c = colores[ev._tipo] || colores.hc;
                   const esHC = ev._tipo === "hc";
                   if (esHC && editandoHC === ev.id) {
