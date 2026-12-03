@@ -8137,7 +8137,7 @@ function StockItem({ item, onEdit, onDelete, onUpdate, pacientes }) {
           <div>
             <div style={{ fontSize: 11, fontWeight: 700, color: "#555", marginBottom: 6 }}>Asignar a paciente:</div>
             <SelectorPaciente pacientes={pacientes} placeholder="— Sin asignar —" style={{ maxWidth: 300 }} value={item.paciente_id || ""}
-              onChange={id => onUpdate({ ...item, paciente_id: id || null, estado: id ? "vendido" : item.estado })} />
+              onChange={id => onUpdate({ ...item, paciente_id: id || null, estado: id && item.estado !== "reservado" ? "vendido" : item.estado })} />
           </div>
         </div>
       )}
