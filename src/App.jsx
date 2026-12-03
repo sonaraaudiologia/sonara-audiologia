@@ -1535,6 +1535,45 @@ function useSupabase() {
     return () => channels.forEach(ch => supabase.removeChannel(ch));
   }, []);
 
+  // ── Re-sincronización de la agenda ────────────────────────────────────────
+  // El realtime de Supabase NO re-envía los cambios que se perdieron mientras la
+  // pestaña estuvo en segundo plano, la compu suspendida o sin conexión. Por eso un
+  // usuario podía no ver un turno/bloqueo creado desde otro usuario hasta recargar.
+  // Volvemos a traer turnos y recordatorios al volver a la pestaña, al recuperar
+  // conexión y cada 2 minutos mientras la app está visible.
+  useEffect(() => {
+    let ultimo = Date.now();
+    let enCurso = false;
+    async function refrescarAgenda(forzar = false) {
+      if (enCurso) return;
+      if (!forzar && Date.now() - ultimo < 15000) return;
+      enCurso = true;
+      try {
+        const [tur, rec] = await Promise.all([
+          traerTodas(() => supabase.from("turnos").select("*").order("fecha").order("hora")),
+          traerTodas(() => supabase.from("recordatorios").select("*").order("fecha").order("hora")),
+        ]);
+        if (!tur.error && !rec.error) {
+          setData(prev => ({ ...prev, turnos: tur.data || [], recordatorios: rec.data || [] }));
+          ultimo = Date.now();
+        }
+      } catch (e) { console.error("Error re-sincronizando agenda:", e); }
+      finally { enCurso = false; }
+    }
+    const alVolver = () => { if (document.visibilityState === "visible") refrescarAgenda(); };
+    const alReconectar = () => refrescarAgenda(true);
+    document.addEventListener("visibilitychange", alVolver);
+    window.addEventListener("focus", alVolver);
+    window.addEventListener("online", alReconectar);
+    const intervalo = setInterval(() => { if (document.visibilityState === "visible") refrescarAgenda(true); }, 120000);
+    return () => {
+      document.removeEventListener("visibilitychange", alVolver);
+      window.removeEventListener("focus", alVolver);
+      window.removeEventListener("online", alReconectar);
+      clearInterval(intervalo);
+    };
+  }, []);
+
   // Supabase devuelve como máximo 1000 filas por consulta: se trae todo por páginas
   async function traerTodas(armarQuery) {
     const PAGINA = 1000;
