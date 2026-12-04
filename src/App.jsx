@@ -4556,7 +4556,7 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
     const osPac = (p.obraSocial || p.obra_social || "").trim();
     const matchOS = filtroOS === "" || (filtroOS === "__particular__" ? (osPac === "" || OS_NO_VALIDAS.includes(claveOS(osPac))) : coincideFiltro(osPac, filtroOS));
     const derPac = (p.derivadoPor || p.derivado_por || "").trim();
-    const matchDer = filtroDerivante === "" || (filtroDerivante === "__sin__" ? derPac === "" : coincideFiltro(derPac, filtroDerivante));
+    const matchDer = filtroDerivante === "" || (filtroDerivante === "__sin__" ? derPac === "" : coincideDerivante(derPac, filtroDerivante));
     return matchBusqueda && matchEtiqueta && matchOS && matchDer;
   });
 
@@ -4590,7 +4590,25 @@ function Pacientes({ data, db, usuario, pacienteAEditar, onPacienteEditado, onAb
       .sort((a,b) => a.label.localeCompare(b.label, "es"));
   }
   const opcionesOS = armarOpciones(externos.filter(x => x.tipo === "obra_social").map(x => x.nombre), "obraSocial", "obra_social");
-  const opcionesDerivante = armarOpciones(externos.filter(x => x.tipo !== "obra_social").map(x => x.nombre), "derivadoPor", "derivado_por");
+  // Derivantes: agrupa variantes del mismo médico ("Dra Principi" ↔ "Daniela Principi") con coincideDerivante.
+  // El value de cada opción es el nombre a mostrar (el más completo del grupo, priorizando el catálogo).
+  function armarOpcionesDerivante() {
+    const grupos = [];
+    const sumar = (nom, deCatalogo) => {
+      const t = (nom || "").trim();
+      if (!t) return;
+      const g = grupos.find(x => coincideDerivante(t, x.label));
+      if (!g) { grupos.push({ label: t, deCatalogo }); return; }
+      if (!g.deCatalogo && palabrasDerivante(t).length > palabrasDerivante(g.label).length) g.label = t;
+    };
+    externos.filter(x => x.tipo !== "obra_social").forEach(x => sumar(x.nombre, true));
+    data.pacientes.forEach(p => sumar(p.derivadoPor || p.derivado_por, false));
+    return grupos
+      .map(g => ({ key: g.label, label: g.label, n: data.pacientes.filter(p => coincideDerivante(p.derivadoPor || p.derivado_por || "", g.label)).length }))
+      .filter(o => o.n > 0 || externos.some(x => x.nombre === o.label))
+      .sort((a,b) => a.label.localeCompare(b.label, "es"));
+  }
+  const opcionesDerivante = armarOpcionesDerivante();
 
   async function guardar() {
     if (!form.nombre || !form.apellido) return alert("Nombre y apellido son obligatorios.");
@@ -6757,6 +6775,99 @@ function Profesionales({ data }) {
   }
   function derivCount(nombre) { return pacientesPorProf(nombre).length; }
 
+  // ── Unificar duplicados ──────────────────────────────────────────────────
+  // 1) Médicos repetidos dentro del catálogo (ej: "Dra Principi" y "Daniela Principi").
+  // 2) Fichas/ventas cuyo "Derivado por" no es exactamente un nombre del catálogo pero coincide con uno solo.
+  const [verUnificar, setVerUnificar] = useState(false);
+  const [unificando, setUnificando] = useState(false);
+  const pesoNombre = p => palabrasDerivante(p.nombre).length * 1000 + (p.seguimiento || []).length;
+
+  const gruposDupCatalogo = (() => {
+    const grupos = [];
+    profesionales.forEach(p => {
+      const g = grupos.find(gr => gr.some(x => coincideDerivante(x.nombre, p.nombre)));
+      if (g) g.push(p); else grupos.push([p]);
+    });
+    return grupos.filter(g => g.length > 1).map(g => [...g].sort((a,b) => pesoNombre(b) - pesoNombre(a)));
+  })();
+
+  const analisisFichas = (() => {
+    const nombresCat = new Set(profesionales.map(p => p.nombre));
+    const porDestino = {}, ambiguos = {}, sinCatalogo = {};
+    const regs = [
+      ...data.pacientes.map(p => ({ tabla: "pacientes", id: p.id, txt: (p.derivadoPor || p.derivado_por || "").trim() })),
+      ...data.ventas.map(v => ({ tabla: "ventas", id: v.id, txt: (v.derivado_por || "").trim() })),
+    ];
+    regs.forEach(r => {
+      if (!r.txt || nombresCat.has(r.txt)) return;
+      if (obrasSociales.some(o => normalizar(o.nombre) === normalizar(r.txt))) return;
+      const cands = profesionales.filter(p => coincideDerivante(r.txt, p.nombre));
+      const destino = cands.length === 1 ? porDestino : cands.length > 1 ? ambiguos : sinCatalogo;
+      const k = cands.length === 1 ? cands[0].nombre : r.txt;
+      if (!destino[k]) destino[k] = { nombre: k, cands: cands.map(c => c.nombre), regs: [] };
+      destino[k].regs.push(r);
+    });
+    return { porDestino: Object.values(porDestino), ambiguos: Object.values(ambiguos), sinCatalogo: Object.values(sinCatalogo) };
+  })();
+  const pendientesUnificar = gruposDupCatalogo.length + analisisFichas.porDestino.length;
+
+  const contarRegs = regs => {
+    const np = regs.filter(r => r.tabla === "pacientes").length, nv = regs.filter(r => r.tabla === "ventas").length;
+    return [np && `${np} paciente${np !== 1 ? "s" : ""}`, nv && `${nv} venta${nv !== 1 ? "s" : ""}`].filter(Boolean).join(", ");
+  };
+
+  async function renombrarRegistros(regs, nombre) {
+    for (const tabla of ["pacientes", "ventas"]) {
+      const ids = regs.filter(r => r.tabla === tabla).map(r => r.id);
+      if (!ids.length) continue;
+      const { error } = await supabase.from(tabla).update({ derivado_por: nombre }).in("id", ids);
+      if (error) throw error;
+    }
+  }
+
+  async function unificarFichas(grupos) {
+    if (!grupos.length) return;
+    const total = grupos.reduce((s, g) => s + g.regs.length, 0);
+    if (!window.confirm(`Se va a reemplazar el "Derivado por" en ${total} registro${total !== 1 ? "s" : ""} por el nombre del catálogo. ¿Continuar?`)) return;
+    setUnificando(true);
+    try {
+      for (const g of grupos) {
+        const textos = [...new Set(g.regs.map(r => r.txt))];
+        await renombrarRegistros(g.regs, g.nombre);
+        await logAuditoria(window.__sonaraUsuario, "EDITAR", "pacientes",
+          `Derivante unificado: ${textos.map(t => `"${t}"`).join(", ")} → "${g.nombre}" (${contarRegs(g.regs)})`,
+          { textos }, { nombre: g.nombre, registros: g.regs });
+      }
+    } catch (e) { alert(`No se pudo unificar: ${e.message || e}`); }
+    finally { setUnificando(false); }
+  }
+
+  async function fusionarCatalogo(grupo, principal) {
+    const otros = grupo.filter(p => p.id !== principal.id);
+    if (!window.confirm(`Se van a fusionar ${grupo.map(p => `"${p.nombre}"`).join(" y ")} en "${principal.nombre}".\n\nEl seguimiento y los datos de contacto pasan a "${principal.nombre}", las fichas y ventas se actualizan, y se borran los demás del catálogo. ¿Continuar?`)) return;
+    setUnificando(true);
+    try {
+      const fusionado = { ...principal };
+      ["especialidad", "institucion", "telefono", "email", "localidad", "alias_cbu"].forEach(c => {
+        if (!(fusionado[c] || "").trim()) fusionado[c] = otros.map(o => o[c]).find(v => (v || "").trim()) || fusionado[c] || "";
+      });
+      fusionado.notas = [principal.notas, ...otros.map(o => o.notas)].filter(n => (n || "").trim()).join(" · ");
+      fusionado.seguimiento = [principal, ...otros].flatMap(p => p.seguimiento || []).sort((a,b) => (a.fecha || "").localeCompare(b.fecha || ""));
+      await actualizar(fusionado);
+      const nombresOtros = new Set(otros.map(o => o.nombre));
+      const regs = [
+        ...data.pacientes.filter(p => nombresOtros.has((p.derivadoPor || p.derivado_por || "").trim())).map(p => ({ tabla: "pacientes", id: p.id })),
+        ...data.ventas.filter(v => nombresOtros.has((v.derivado_por || "").trim())).map(v => ({ tabla: "ventas", id: v.id })),
+      ];
+      await renombrarRegistros(regs, principal.nombre);
+      for (const o of otros) await eliminar(o.id);
+      await logAuditoria(window.__sonaraUsuario, "EDITAR", "profesionales_externos",
+        `Derivadores fusionados: ${otros.map(o => `"${o.nombre}"`).join(", ")} → "${principal.nombre}"${regs.length ? ` (${contarRegs(regs)})` : ""}`,
+        otros, fusionado);
+    } catch (e) { alert(`No se pudo fusionar: ${e.message || e}`); }
+    finally { setUnificando(false); }
+  }
+
   function abrirNuevo() {
     setForm(subTab === "profesionales" ? FORM_PROF_VACIO : FORM_OS_VACIO);
     setModal("nuevo");
@@ -6798,8 +6909,81 @@ function Profesionales({ data }) {
       {/* Header */}
       <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16 }}>
         <div style={{ fontSize:18, fontWeight:700, color:"#1a1a2e" }}>🔗 Derivadores</div>
-        <button onClick={abrirNuevo} style={btnPrimary}>+ Nuevo</button>
+        <div style={{ display:"flex", gap:8 }}>
+          <button onClick={()=>setVerUnificar(true)} style={{ ...btnSecondary, background: pendientesUnificar ? "#FEF3C7" : "#F3F4F6", color: pendientesUnificar ? "#92400E" : "#374151" }}>
+            🧹 Unificar duplicados{pendientesUnificar ? ` (${pendientesUnificar})` : ""}
+          </button>
+          <button onClick={abrirNuevo} style={btnPrimary}>+ Nuevo</button>
+        </div>
       </div>
+
+      {verUnificar && (
+        <Modal title="🧹 Unificar derivantes duplicados" onClose={()=>!unificando && setVerUnificar(false)}>
+          {unificando && <div style={{ background:"#EEF2FF", color:"#4338CA", borderRadius:8, padding:"8px 12px", fontSize:13, fontWeight:600, marginBottom:12 }}>⏳ Guardando cambios...</div>}
+
+          {pendientesUnificar === 0 && analisisFichas.ambiguos.length === 0 && (
+            <div style={{ textAlign:"center", padding:"20px 0", color:"#065F46", fontWeight:600 }}>✅ No hay derivantes duplicados.</div>
+          )}
+
+          {gruposDupCatalogo.length > 0 && (
+            <div style={{ marginBottom:18 }}>
+              <div style={{ fontSize:12, fontWeight:700, color:"#92400E", textTransform:"uppercase", marginBottom:4 }}>Repetidos en el catálogo</div>
+              <div style={{ fontSize:12, color:"#666", marginBottom:8 }}>Elegí con qué nombre queda. Se juntan el seguimiento y los datos, y se actualizan las fichas.</div>
+              {gruposDupCatalogo.map(g => (
+                <div key={g.map(p=>p.id).join("-")} style={{ background:"#FFFBEB", border:"1px solid #FDE68A", borderRadius:8, padding:"10px 12px", marginBottom:8 }}>
+                  {g.map(p => (
+                    <div key={p.id} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, padding:"4px 0" }}>
+                      <div style={{ fontSize:13 }}>
+                        <span style={{ fontWeight:700 }}>{p.nombre}</span>
+                        <span style={{ color:"#888", fontSize:12 }}> · {derivCount(p.nombre)} pac. · {(p.seguimiento||[]).length} seguim.</span>
+                      </div>
+                      <button disabled={unificando} onClick={()=>fusionarCatalogo(g, p)} style={{ ...btnPrimary, padding:"5px 10px", fontSize:12, whiteSpace:"nowrap" }}>Dejar este</button>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {analisisFichas.porDestino.length > 0 && (
+            <div style={{ marginBottom:18 }}>
+              <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
+                <div style={{ fontSize:12, fontWeight:700, color:"#1a6b6b", textTransform:"uppercase" }}>Fichas escritas distinto al catálogo</div>
+                <button disabled={unificando} onClick={()=>unificarFichas(analisisFichas.porDestino)} style={{ ...btnPrimary, padding:"5px 12px", fontSize:12 }}>Unificar todas</button>
+              </div>
+              {analisisFichas.porDestino.map(g => (
+                <div key={g.nombre} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, background:"#F0FDFA", border:"1px solid #CCFBF1", borderRadius:8, padding:"8px 12px", marginBottom:6 }}>
+                  <div style={{ fontSize:13 }}>
+                    {[...new Set(g.regs.map(r=>r.txt))].map(t => <div key={t} style={{ color:"#92400E" }}>"{t}"</div>)}
+                    <div>→ <b>{g.nombre}</b> <span style={{ color:"#888", fontSize:12 }}>({contarRegs(g.regs)})</span></div>
+                  </div>
+                  <button disabled={unificando} onClick={()=>unificarFichas([g])} style={{ ...btnSecondary, padding:"5px 10px", fontSize:12 }}>Unificar</button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {analisisFichas.ambiguos.length > 0 && (
+            <div style={{ marginBottom:18 }}>
+              <div style={{ fontSize:12, fontWeight:700, color:"#991B1B", textTransform:"uppercase", marginBottom:4 }}>Para revisar a mano</div>
+              <div style={{ fontSize:12, color:"#666", marginBottom:8 }}>Coinciden con más de un médico del catálogo. {gruposDupCatalogo.length > 0 && "Si son el mismo, fusionalos arriba primero."}</div>
+              {analisisFichas.ambiguos.map(g => (
+                <div key={g.nombre} style={{ fontSize:13, background:"#FEF2F2", borderRadius:8, padding:"6px 12px", marginBottom:6 }}>
+                  "<b>{g.nombre}</b>" ({contarRegs(g.regs)}) → ¿{g.cands.join(" o ")}?
+                </div>
+              ))}
+            </div>
+          )}
+
+          {analisisFichas.sinCatalogo.length > 0 && (
+            <div>
+              <div style={{ fontSize:12, fontWeight:700, color:"#555", textTransform:"uppercase", marginBottom:4 }}>No están en el catálogo</div>
+              <div style={{ fontSize:12, color:"#888", marginBottom:6 }}>Si querés unificarlos, cargalos con "+ Nuevo" y volvé a abrir esta ventana.</div>
+              <div style={{ fontSize:12, color:"#555" }}>{analisisFichas.sinCatalogo.map(g => `${g.nombre} (${g.regs.length})`).join(" · ")}</div>
+            </div>
+          )}
+        </Modal>
+      )}
 
       {/* Stats row */}
       <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:10, marginBottom:16 }}>
